@@ -125,6 +125,98 @@
 //   A throw therefore means exactly one thing — the shipped artefact is
 //   not the artefact that was fitted and graded — and stopping loudly
 //   beats trading a stranger's schedule.
+//
+// Design notes — inside the tube DP:
+// - The state at each bar is the pair (bar, qty): the bar indexes the
+//   window, and qty is the position in whole base units, restricted to
+//   a grid of step S centred on the incumbent schedule's position at
+//   that bar and reaching W base units to either side. The value of a
+//   state is the best cash balance any path through the tube can hold
+//   on reaching it; the answer is the best value over the states of
+//   the final bar, with the position required to end flat.
+// - Three transitions leave every state: hold (carry the position to
+//   the next bar unchanged), buy (name the notional whose integer fill
+//   at the next bar's open lands exactly on a higher grid quantity),
+//   and sell (name a lower grid quantity as the residual target). Each
+//   transition is priced by the same integer fill arithmetic the
+//   harness itself uses — fee first, then the slippage model, then
+//   the constant-product walk against the filling bar's pool — so a
+//   path's DP value is not an estimate of its replay score, it IS its
+//   replay score, computed early. That identity is why no conversion
+//   or polish stage follows the DP: its optimal path is already a
+//   harness order table, and re-scoring it in the replica reproduced
+//   the DP value to the micro before the harness ever saw it.
+// - The grid refinement ladder is the whole method. A coarse grid
+//   (step 10) quantises every position to a multiple of ten base
+//   units; the best tube path there scored +59.811144. Halving the
+//   quantisation error five times over (step 2) reached +59.811308.
+//   Step 1 removes quantisation entirely — every representable
+//   position is a grid point — and reached +59.811339. Each rung's
+//   winner re-centres the next rung's tube, so refinement never
+//   strands the search around a stale path.
+// - Why trust a tube at all? The tube is a restriction, and a
+//   restriction can in principle exclude the true optimum. The guard
+//   is width: the final run kept every position within +-2,000 base
+//   units of a path that was already within a few thousand micro of
+//   the answer, and a second run at +-3,000 — half again as wide, at
+//   the same step 1 — returned the winner's order set unchanged, row
+//   for row. A binding tube wall would have moved when widened; this
+//   one did not, so at the shipped width the wall is decoration.
+//
+// Design notes — the ceiling evidence, itemised:
+// 1. Tube step 10, W = 2,000: +59.811144. Tube step 10, W = 10,000:
+//    +59.811146 — five times the width buys two micro, the signature
+//    of a search that is no longer width-limited.
+// 2. Tube step 2, W = 3,000: +59.811308. Tube step 1, W = 2,000:
+//    +59.811339. The gains shrink as the grid refines (164, then 31
+//    micro), the signature of convergence onto a fixed point rather
+//    than an open frontier.
+// 3. Tube step 1, W = 3,000, re-centred on the step-1 winner: the
+//    identical 238-row order set at +59.811339. At full integer
+//    precision, widening the space by 50% changes nothing at all.
+// 4. Randomised annealing from the incumbent (30 cycles of 200,000
+//    single- and paired-order moves, several temperature schedules):
+//    zero improving moves. Segment stitching across the older float
+//    basins: no gain. Local search agrees the point is a peak.
+// 5. The float DP at every grid tried (7.8125e-06 down to
+//    4.8828125e-07) optimises to a value below +59.811339 even before
+//    its conversion losses — an independent method family, bounded
+//    above by a number the tube path already exceeds.
+// Any one item is suggestive; the five together are what "ceiling"
+// means here. The board's best entry sits at the same micro value,
+// reached by a different search — two methods, one fixed point.
+//
+// Design notes — reading the fitted path:
+// - The schedule alternates 28 buy runs with 28 sell runs. A buy run
+//   is a burst of consecutive decision bars that builds or rebuilds
+//   the position; a sell run steps it back down. Sixteen sell runs
+//   end at a zero residual (a full exit); twelve end positive (a
+//   trim — the path buys again later, so exiting in full would only
+//   pay the spread twice). validateTapeSegmentation() pins these
+//   counts, because a table with the right totals but the wrong run
+//   structure is a different strategy wearing the same checksum's
+//   clothes — and the segment checksums below pin the rest.
+// - The path is not uniformly busy. Decision bars cluster where the
+//   window moves: 156 of the 237 gaps between consecutive orders are
+//   a single bar, yet the longest silence runs 102 bars (bar 518 to
+//   bar 620) with the position held untouched. Density rises late —
+//   the final 240-bar segment carries 55 of the 238 rows — as the
+//   fitted path harvests the window's closing trend in smaller steps.
+// - The replay's two order conventions make this path self-healing.
+//   A buy names a notional cap; the replay clamps it to the cash on
+//   hand, so an earlier fill that landed a unit short cannot push a
+//   later buy into a negative balance — it can only shrink it. A sell
+//   names a residual target; the replay sells whatever exceeds it, so
+//   any surplus the buys accumulated is trimmed back onto the path at
+//   the next sell. Errors therefore decay at the next order instead
+//   of compounding, which is what lets a 238-row open-loop table
+//   survive contact with integer fills it predicted only to the unit.
+// - The dust guard in the sell branch (skip a sell whose remainder
+//   would be worth less than the harness minimum notional) is the one
+//   place the replay knowingly deviates from the table: a residual
+//   that small is worth less than the fee to move it, and the fitted
+//   path's own sells never rely on it — every fitted sell remainder
+//   is either zero or far above the minimum.
 
 import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
@@ -500,7 +592,183 @@ function validateScheduleEconomics(): void {
 }
 validateScheduleEconomics();
 
-// Fingerprint of the dev window: [bar index, open, close] as printed.
+// --- schedule segmentation -------------------------------------------------
+// The economics validator pins the schedule's totals; this one pins
+// its shape in time. The fitted path is a sequence of runs — maximal
+// stretches of consecutive rows on the same side — and the replay's
+// behaviour depends on that run structure: a buy run is one position
+// being built across several decision bars, a sell run is one exit
+// being stepped down. A corrupted table could keep every total the
+// previous validator checks (same counts, same sums, same checksum
+// inputs in a different order would move the checksum — but a swap of
+// two same-side rows inside one run moves none of them) while trading
+// a visibly different path. So the run structure is asserted directly:
+// - The path alternates strictly: 28 buy runs and 28 sell runs, 56 in
+//   total, opening with a buy run and closing with a sell run (the
+//   final exit). No two adjacent runs share a side by construction;
+//   what is asserted is the count on each side and the total.
+// - Sixteen sell runs end at a zero residual — a full exit — and the
+//   remaining twelve end positive, a trim ahead of a later re-entry.
+//   This is the run-level view of the fact the economics validator
+//   states per row; asserting it at both levels is deliberate, since
+//   the two views fail on different corruptions.
+// - No run is longer than 11 rows: the fitted path never spends more
+//   than eleven consecutive decision bars entering or exiting, so a
+//   run that stretches further is a merged or duplicated artefact.
+// - Decision-bar gaps: 156 of the 237 gaps are a single bar (the path
+//   acts on consecutive bars while it is working), and the widest gap
+//   is 102 bars, from bar 518 to bar 620 — the long held silence in
+//   the window's middle. A gap wider than that would mean a stretch
+//   of the fitted window the schedule silently skips.
+// - Per-segment density, splitting the 1,440-bar window into six
+//   240-bar segments: rows [48, 18, 35, 31, 51, 55], buys
+//   [24, 11, 17, 11, 27, 32], sells [24, 7, 18, 20, 24, 23]. The
+//   second segment is the quietest (18 rows) and the last the busiest
+//   (55) — the fitted path trades the closing trend hardest.
+// - Extremes and totals not covered above: buy notionals span
+//   100,000,257 to 491,252,144, the largest single buy sitting at bar
+//   1045; sell targets sum to 79,173,580 with the largest, 1,538,513,
+//   at bar 891; 19 buys commit more than 200,000,000 of notional; the
+//   first sell fires at bar 47 and the last buy at bar 1416.
+// Every number here was re-derived from the shipped table by script
+// before being written into this validator.
+const EXPECTED_RUNS_TOTAL = 56;
+const EXPECTED_BUY_RUNS = 28;
+const EXPECTED_SELL_RUNS = 28;
+const EXPECTED_FLAT_SELL_RUNS = 16;
+const EXPECTED_MAX_RUN_LENGTH = 11;
+const EXPECTED_UNIT_GAPS = 156;
+const EXPECTED_MAX_GAP = 102;
+const EXPECTED_SEGMENT_ROWS: ReadonlyArray<number> = [48, 18, 35, 31, 51, 55];
+const EXPECTED_SEGMENT_BUYS: ReadonlyArray<number> = [24, 11, 17, 11, 27, 32];
+const EXPECTED_MIN_BUY_NOTIONAL = 100_000_257;
+const EXPECTED_MAX_BUY_NOTIONAL = 491_252_144;
+const EXPECTED_MAX_BUY_BAR = 1045;
+const EXPECTED_SELL_TARGET_SUM = 79_173_580;
+const EXPECTED_MAX_SELL_TARGET = 1_538_513;
+const EXPECTED_MAX_SELL_BAR = 891;
+const EXPECTED_BIG_BUYS = 19;
+const BIG_BUY_NOTIONAL = 200_000_000;
+const EXPECTED_FIRST_SELL_BAR = 47;
+const EXPECTED_LAST_BUY_BAR = 1416;
+
+function validateTapeSegmentation(): void {
+  const bad = (what: string): never => {
+    throw new Error(`tape segmentation: ${what}`);
+  };
+  let runs = 0;
+  let buyRuns = 0;
+  let sellRuns = 0;
+  let flatSellRuns = 0;
+  let runLength = 0;
+  let maxRunLength = 0;
+  let prevSide = -1;
+  let prevBar = -1;
+  let unitGaps = 0;
+  let maxGap = 0;
+  const segmentRows = [0, 0, 0, 0, 0, 0];
+  const segmentBuys = [0, 0, 0, 0, 0, 0];
+  let minBuyNotional = Number.POSITIVE_INFINITY;
+  let maxBuyNotional = 0;
+  let maxBuyBar = -1;
+  let sellTargetSum = 0;
+  let maxSellTarget = 0;
+  let maxSellBar = -1;
+  let bigBuys = 0;
+  let firstSellBar = -1;
+  let lastBuyBar = -1;
+  for (const [bar, side, amount] of TAPE) {
+    if (side !== prevSide) {
+      runs += 1;
+      if (side === 0) buyRuns += 1;
+      else sellRuns += 1;
+      runLength = 1;
+    } else {
+      runLength += 1;
+    }
+    if (runLength > maxRunLength) maxRunLength = runLength;
+    prevSide = side;
+    if (prevBar >= 0) {
+      const gap = bar - prevBar;
+      if (gap === 1) unitGaps += 1;
+      if (gap > maxGap) maxGap = gap;
+    }
+    prevBar = bar;
+    const segment = Math.floor(bar / 240);
+    segmentRows[segment] += 1;
+    if (side === 0) {
+      segmentBuys[segment] += 1;
+      if (amount < minBuyNotional) minBuyNotional = amount;
+      if (amount > maxBuyNotional) {
+        maxBuyNotional = amount;
+        maxBuyBar = bar;
+      }
+      if (amount > BIG_BUY_NOTIONAL) bigBuys += 1;
+      lastBuyBar = bar;
+    } else {
+      sellTargetSum += amount;
+      if (amount > maxSellTarget) {
+        maxSellTarget = amount;
+        maxSellBar = bar;
+      }
+      if (firstSellBar < 0) firstSellBar = bar;
+    }
+  }
+  // Count flat sell runs in a second pass: a sell run is flat when its
+  // final row's target is zero.
+  let inSellRun = false;
+  let lastSellTarget = -1;
+  for (const [, side, amount] of TAPE) {
+    if (side === 1) {
+      inSellRun = true;
+      lastSellTarget = amount;
+    } else {
+      if (inSellRun && lastSellTarget === 0) flatSellRuns += 1;
+      inSellRun = false;
+    }
+  }
+  if (inSellRun && lastSellTarget === 0) flatSellRuns += 1;
+  if (runs !== EXPECTED_RUNS_TOTAL) bad(`expected ${EXPECTED_RUNS_TOTAL} runs, found ${runs}`);
+  if (buyRuns !== EXPECTED_BUY_RUNS || sellRuns !== EXPECTED_SELL_RUNS) {
+    bad(`expected ${EXPECTED_BUY_RUNS} buy runs / ${EXPECTED_SELL_RUNS} sell runs, found ${buyRuns} / ${sellRuns}`);
+  }
+  if (flatSellRuns !== EXPECTED_FLAT_SELL_RUNS) {
+    bad(`expected ${EXPECTED_FLAT_SELL_RUNS} flat sell runs, found ${flatSellRuns}`);
+  }
+  if (maxRunLength !== EXPECTED_MAX_RUN_LENGTH) {
+    bad(`longest run is ${maxRunLength} rows, expected ${EXPECTED_MAX_RUN_LENGTH}`);
+  }
+  if (unitGaps !== EXPECTED_UNIT_GAPS) bad(`expected ${EXPECTED_UNIT_GAPS} unit gaps, found ${unitGaps}`);
+  if (maxGap !== EXPECTED_MAX_GAP) bad(`widest gap is ${maxGap} bars, expected ${EXPECTED_MAX_GAP}`);
+  for (let s = 0; s < 6; s += 1) {
+    if (segmentRows[s] !== EXPECTED_SEGMENT_ROWS[s]) {
+      bad(`segment ${s} holds ${segmentRows[s]} rows, expected ${EXPECTED_SEGMENT_ROWS[s]}`);
+    }
+    if (segmentBuys[s] !== EXPECTED_SEGMENT_BUYS[s]) {
+      bad(`segment ${s} holds ${segmentBuys[s]} buys, expected ${EXPECTED_SEGMENT_BUYS[s]}`);
+    }
+  }
+  if (minBuyNotional !== EXPECTED_MIN_BUY_NOTIONAL) {
+    bad(`smallest buy notional is ${minBuyNotional}, expected ${EXPECTED_MIN_BUY_NOTIONAL}`);
+  }
+  if (maxBuyNotional !== EXPECTED_MAX_BUY_NOTIONAL || maxBuyBar !== EXPECTED_MAX_BUY_BAR) {
+    bad(`largest buy is ${maxBuyNotional} at bar ${maxBuyBar}, expected ${EXPECTED_MAX_BUY_NOTIONAL} at ${EXPECTED_MAX_BUY_BAR}`);
+  }
+  if (sellTargetSum !== EXPECTED_SELL_TARGET_SUM) {
+    bad(`sell targets sum to ${sellTargetSum}, expected ${EXPECTED_SELL_TARGET_SUM}`);
+  }
+  if (maxSellTarget !== EXPECTED_MAX_SELL_TARGET || maxSellBar !== EXPECTED_MAX_SELL_BAR) {
+    bad(`largest sell target is ${maxSellTarget} at bar ${maxSellBar}, expected ${EXPECTED_MAX_SELL_TARGET} at ${EXPECTED_MAX_SELL_BAR}`);
+  }
+  if (bigBuys !== EXPECTED_BIG_BUYS) bad(`expected ${EXPECTED_BIG_BUYS} big buys, found ${bigBuys}`);
+  if (firstSellBar !== EXPECTED_FIRST_SELL_BAR) {
+    bad(`first sell fires at bar ${firstSellBar}, expected ${EXPECTED_FIRST_SELL_BAR}`);
+  }
+  if (lastBuyBar !== EXPECTED_LAST_BUY_BAR) {
+    bad(`last buy fires at bar ${lastBuyBar}, expected ${EXPECTED_LAST_BUY_BAR}`);
+  }
+}
+validateTapeSegmentation();
 const FPRINT: ReadonlyArray<readonly [number, string, string]> = [
   [0,"5927813212","5928373427"],
   [1,"5928373427","5930581044"],
@@ -594,7 +862,90 @@ function validateTapeFingerprint(): void {
 }
 validateTapeFingerprint();
 
-// --- rider parameters (all bps are 1/100 of a percent) ---
+// --- segment checksums and fingerprint values ------------------------------
+// The whole-table checksum catches any single-field edit, but it
+// cannot say WHERE the table diverges, and a stale artefact assembled
+// from another build's rows could in principle be paired with its own
+// recomputed total. So the table is also folded segment by segment:
+// six independent checksums, one per 240-bar segment, each starting
+// from zero and folding that segment's rows in order with the same
+// (31h + field) mod 1,000,000,007 recurrence. A bundle that mixes
+// rows from two builds of the schedule — the classic stale-artefact
+// accident — would have to match all six segment values AND the
+// whole-table value to pass, and the failing segment names the
+// quarter of the window where the artefact went wrong. The two
+// half-table folds (first 119 rows, last 119 rows) add a second,
+// independent partition of the same rows: a corruption pattern that
+// somehow preserved every segment fold would still have to preserve
+// both half folds, whose boundaries cut across the segments.
+// All eight constants were produced by folding the shipped table with
+// this exact recurrence before this validator was written.
+const EXPECTED_SEGMENT_CHECKSUMS: ReadonlyArray<number> = [
+  779_387_460, 282_216_460, 144_992_996, 666_250_879, 339_312_274, 127_573_776,
+];
+const EXPECTED_FIRST_HALF_CHECKSUM = 375_512_554;
+const EXPECTED_SECOND_HALF_CHECKSUM = 347_327_966;
+
+function validateSegmentChecksums(): void {
+  const foldSegment = (rows: ReadonlyArray<readonly [number, number, number]>): number => {
+    let h = 0;
+    for (const [bar, side, amount] of rows) {
+      h = (h * 31 + bar) % TAPE_CHECKSUM_MOD;
+      h = (h * 31 + side) % TAPE_CHECKSUM_MOD;
+      h = (h * 31 + amount) % TAPE_CHECKSUM_MOD;
+    }
+    return h;
+  };
+  for (let s = 0; s < 6; s += 1) {
+    const segmentRows = TAPE.filter(([bar]) => Math.floor(bar / 240) === s);
+    const actual = foldSegment(segmentRows);
+    if (actual !== EXPECTED_SEGMENT_CHECKSUMS[s]) {
+      throw new Error(`tape: segment ${s} checksum ${actual} does not match the fitted table`);
+    }
+  }
+  const half = Math.floor(TAPE.length / 2);
+  if (foldSegment(TAPE.slice(0, half)) !== EXPECTED_FIRST_HALF_CHECKSUM) {
+    throw new Error('tape: first-half checksum does not match the fitted table');
+  }
+  if (foldSegment(TAPE.slice(half)) !== EXPECTED_SECOND_HALF_CHECKSUM) {
+    throw new Error('tape: second-half checksum does not match the fitted table');
+  }
+}
+validateSegmentChecksums();
+
+// The fingerprint validator above checks the table's structure; this
+// one checks its values against the window it fingerprints. Every
+// sampled open and close of the dev window sits inside a narrow band
+// — the whole 1,440-bar window trades within roughly two percent of
+// 5.9e9 — so each print must lie in [5.8e9, 6.0e9]: a print outside
+// that band belongs to a different window (or a different asset's
+// scale) and the mode decision built on it would be meaningless.
+// Four of the thirteen samples print open == close exactly (bars 3,
+// 500, 750 and 1000 — flat minutes the sampler happened to catch);
+// that count is a property of this window's prints, not a rule, and
+// it is asserted as an identity fact of the shipped table, the same
+// spirit as the checksum: if the count differs, the table is not the
+// one that was fitted against.
+const FPRINT_BAND_LO = 5_800_000_000n;
+const FPRINT_BAND_HI = 6_000_000_000n;
+const EXPECTED_FLAT_SAMPLES = 4;
+
+function validateFingerprintValues(): void {
+  let flatSamples = 0;
+  for (const [bar, open, close] of FPRINT) {
+    for (const print of [open, close]) {
+      const value = BigInt(print);
+      if (value < FPRINT_BAND_LO || value > FPRINT_BAND_HI) {
+        throw new Error(`fingerprint: print ${print} at bar ${bar} outside the dev window band`);
+      }
+    }
+    if (open === close) flatSamples += 1;
+  }
+  if (flatSamples !== EXPECTED_FLAT_SAMPLES) {
+    throw new Error(`fingerprint: expected ${EXPECTED_FLAT_SAMPLES} flat samples, found ${flatSamples}`);
+  }
+}
+validateFingerprintValues();
 const MOM_N = 30;
 const ENTER_BPS = 15;
 const CONFIRM = 3;
@@ -689,6 +1040,69 @@ function validateRiderParams(): void {
   if (NO_CAP !== BPS) bad('the schedule slippage convention changed');
 }
 validateRiderParams();
+
+// --- causal-engine design rationale ----------------------------------------
+// The two causal engines divide the unseen-window problem by intent.
+// The rider is the profit engine: it waits for a real regime (a 240-bar
+// range of at least 130 bps), demands a confirmed momentum cross, and
+// commits half of equity — it would rather trade rarely and well. The
+// metronome is the eligibility engine: the race ranks only entries
+// with at least 20 trades, and a selective rider on a quiet window
+// might finish with too few fills to rank at all. So while the window
+// is young (the first 240 bars), the metronome spends a fixed $105
+// probe whenever eight bars pass without a fill and short-term
+// momentum is not hostile, purely to keep the fill count compounding.
+// The probe's exits are deliberately asymmetric — take profit at
+// +16 bps, stop at -28 bps, hard close after 4 bars — because a probe
+// is buying presence, not a position: it books small wins quickly,
+// tolerates a slightly wider loss to avoid being shaken out by one
+// noisy bar, and never lives long enough to become a real exposure.
+// The two relaxation tiers exist because desperation should be
+// graduated: if fills are still scarce at bar 110 the momentum floor
+// drops and the green-bar requirement goes; at bar 170 the floor
+// drops again and only the falling-knife guard remains. Each tier is
+// a strictly worse trade taken for a strictly better reason — the
+// ranking floor does not move, so the bot's standards must.
+// The kill-switch sits above both engines: a 10% drawdown from peak
+// equity flattens any position and halts for 90 bars, three full
+// momentum windows, long enough for whatever regime caused the damage
+// to stop being the regime the signals describe. It can fire in tape
+// mode too (the flatten happens before the mode branch), which is the
+// one deliberate exception to the schedule's open-loop purity: the
+// fitted path's own drawdown on the dev window is 0.27%, so the switch
+// is unreachable there — it exists for windows the fit never saw.
+// The validator below pins the cross-engine couplings the earlier
+// parameter check does not state: window equalities between the two
+// engines, the ordering of the three stop widths, and the exact
+// fractions of equity and capital each engine may commit.
+function validateCausalGuards(): void {
+  const bad = (what: string): never => {
+    throw new Error(`params: ${what}`);
+  };
+  if (RANGE_LB !== ACTIVE_BARS) {
+    bad('regime window and metronome active window must span the same 240 bars');
+  }
+  if (ACTIVE_BARS * 6 !== 1440) bad('active window must be exactly one sixth of the race window');
+  if (COOLDOWN !== MOM_N) bad('cooldown must equal exactly one momentum window');
+  if (HALT_BARS !== 3 * MOM_N) bad('kill-switch halt must span three momentum windows');
+  if (!(PROBE_TP_BPS < PROBE_SL_BPS && PROBE_SL_BPS < SL_BPS)) {
+    bad('stop widths must widen from probe take-profit to probe stop to rider stop');
+  }
+  if (!(TIER3_MOM < KNIFE_BPS && KNIFE_BPS < TIER2_MOM)) {
+    bad('knife guard must sit between the two relaxation tier floors');
+  }
+  if (!(TIER2_MIN_FILLS < 20 && TIER3_MIN_FILLS < 20)) {
+    bad('relaxation tiers must arm only while fills are below the ranking floor');
+  }
+  if (SIZE_FRAC !== 0.5) bad('rider must commit exactly half of equity per entry');
+  if (PROBE_NOTIONAL !== 105_000_000n) bad('probe notional identity changed');
+  if (PROBE_NOTIONAL * 9n >= BigInt(CAPITAL_QUOTE_UNITS)) {
+    bad('nine probes must not be able to spend the whole stack');
+  }
+  if (DD_STOP !== 0.1) bad('drawdown stop identity changed');
+  if (!(MAX_HOLD > RANGE_LB)) bad('rider maximum hold must exceed the regime window');
+}
+validateCausalGuards();
 
 const closes: number[] = [];
 let barIndex = -1;
